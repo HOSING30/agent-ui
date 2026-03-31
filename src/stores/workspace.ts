@@ -1,5 +1,6 @@
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { defineStore } from 'pinia'
+import { streamChat } from '../api/chat'
 
 export interface AgentMessage {
   id: string
@@ -27,6 +28,8 @@ export interface SessionRecord {
   agentId: string
   title: string
   channel: string
+  pinned?: boolean
+  isStreaming?: boolean
   messages: AgentMessage[]
 }
 
@@ -109,13 +112,13 @@ const sessionsSeed: SessionRecord[] = [
       {
         id: 'm4',
         role: 'user',
-        content: '用户反馈商品破损且超出 7 天，应该怎么处理？',
+        content: '用户反馈商品破损且超过 7 天，应该怎么处理？',
         createdAt: '10:08',
       },
       {
         id: 'm5',
         role: 'assistant',
-        content: '已命中“破损异常”规则，建议进入人工审批，同时调用订单查询和物流异常记录。',
+        content: '已命中“破损异常”规则，建议进入人工审批，同时调订单查询和物流异常记录。',
         createdAt: '10:08',
       },
     ],
@@ -135,26 +138,29 @@ const sessionsSeed: SessionRecord[] = [
       {
         id: 'm7',
         role: 'assistant',
-        content: '您好，我们最近帮助多家金融团队缩短了 30% 的线索响应时间。如果您愿意，我可以结合现有流程给出一个 15 分钟内可验证的自动化方案。',
+        content:
+          '您好，我们最近帮助多家金融团队缩短了 30% 的线索响应时间。如果您愿意，我可以结合现有流程给出一个 15 分钟内可验证的自动化方案。',
         createdAt: '11:26',
       },
     ],
   },
 ]
 
+function getNowTimeLabel() {
+  return new Date().toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
   const agents = ref<AgentProfile[]>(agentsSeed)
   const sessions = ref<SessionRecord[]>(sessionsSeed)
   const activeAgentId = ref(agentsSeed[0].id)
-  const activeSessionId = ref(sessionsSeed[0].id)
 
   const activeAgent = computed(
     () => agents.value.find((agent) => agent.id === activeAgentId.value) ?? agents.value[0],
-  )
-
-  const activeSession = computed(
-    () =>
-      sessions.value.find((session) => session.id === activeSessionId.value) ?? sessions.value[0],
   )
 
   const sessionsForActiveAgent = computed(() =>
@@ -177,62 +183,131 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function selectAgent(agentId: string) {
     activeAgentId.value = agentId
-    const nextSession = sessions.value.find((session) => session.agentId === agentId)
-    if (nextSession) {
-      activeSessionId.value = nextSession.id
-    }
   }
 
-  function selectSession(sessionId: string) {
-    activeSessionId.value = sessionId
-    const session = sessions.value.find((item) => item.id === sessionId)
-    if (session) {
-      activeAgentId.value = session.agentId
-    }
+  function getAgentById(agentId: string) {
+    return agents.value.find((agent) => agent.id === agentId) ?? null
   }
 
-  function sendUserMessage(content: string) {
-    const session = sessions.value.find((item) => item.id === activeSessionId.value)
-    const agent = activeAgent.value
+  function getSessionById(sessionId: string | null | undefined) {
+    if (!sessionId) {
+      return null
+    }
 
-    if (!session || !agent || !content.trim()) {
+    return sessions.value.find((session) => session.id === sessionId) ?? null
+  }
+
+  function createSession(input?: {
+    agentId?: string
+    title?: string
+    channel?: string
+  }) {
+    const agentId = input?.agentId ?? activeAgent.value.id
+    const title = input?.title?.trim() || `新对话 ${getNowTimeLabel()}`
+    const session: SessionRecord = {
+      id: crypto.randomUUID(),
+      agentId,
+      title,
+      channel: input?.channel ?? 'Web Chat',
+      messages: [],
+    }
+
+    sessions.value.unshift(session)
+    activeAgentId.value = agentId
+    return session
+  }
+
+  async function sendUserMessage(sessionId: string, content: string) {
+    const session = getSessionById(sessionId)
+    const agent = session ? getAgentById(session.agentId) : null
+    const question = content.trim()
+
+    if (!session || !agent || !question) {
       return
     }
 
-    const timestamp = new Date().toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    })
+    if (session.isStreaming) {
+      throw new Error('当前会话仍在生成回复，请稍后再试')
+    }
+
+    const timestamp = getNowTimeLabel()
+    const assistantMessage: AgentMessage = {
+      id: crypto.randomUUID(),
+      role: 'assistant',
+      content: '',
+      createdAt: timestamp,
+    }
 
     session.messages.push({
       id: crypto.randomUUID(),
       role: 'user',
-      content: content.trim(),
+      content: question,
       createdAt: timestamp,
     })
-
-    session.messages.push({
-      id: crypto.randomUUID(),
-      role: 'assistant',
-      content: `已收到，我会以“${agent.name}”的策略继续处理，并优先参考 ${agent.knowledgeBases[0]} 与 ${agent.tools[0]} 的上下文。`,
-      createdAt: timestamp,
-    })
-
+    session.messages.push(assistantMessage)
+    session.isStreaming = true
     agent.todayRuns += 1
+
+    try {
+      await streamChat(
+        {
+          session_id: sessionId,
+          question,
+        },
+        {
+          onChunk: async (chunk) => {
+            assistantMessage.content += chunk
+            await nextTick()
+          },
+        },
+      )
+
+      if (!assistantMessage.content.trim()) {
+        assistantMessage.content = '未收到有效回复内容。'
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : '流式请求失败，请检查服务是否可用'
+
+      assistantMessage.content =
+        assistantMessage.content.trim() || `请求失败：${message}`
+      throw error
+    } finally {
+      session.isStreaming = false
+    }
+  }
+
+  function togglePinSession(sessionId: string) {
+    const session = sessions.value.find((item) => item.id === sessionId)
+    if (!session) {
+      return
+    }
+
+    session.pinned = !session.pinned
+  }
+
+  function deleteSession(sessionId: string) {
+    const index = sessions.value.findIndex((item) => item.id === sessionId)
+    if (index === -1) {
+      return
+    }
+
+    sessions.value.splice(index, 1)
   }
 
   return {
     agents,
     sessions,
     activeAgentId,
-    activeSessionId,
     activeAgent,
-    activeSession,
     sessionsForActiveAgent,
     dashboardStats,
     selectAgent,
-    selectSession,
+    getAgentById,
+    getSessionById,
+    createSession,
     sendUserMessage,
+    togglePinSession,
+    deleteSession,
   }
 })

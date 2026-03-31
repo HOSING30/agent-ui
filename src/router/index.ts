@@ -6,7 +6,12 @@ const router = createRouter({
   routes: [
     {
       path: '/',
-      name: 'console',
+      name: 'console-home',
+      component: ConsoleView,
+    },
+    {
+      path: '/session/:sessionId',
+      name: 'console-session',
       component: ConsoleView,
     },
   ],
